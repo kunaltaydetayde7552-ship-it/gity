@@ -159,12 +159,8 @@ fn load_from_tree(tree: &Tree, repo_path: &Path, limit: usize) -> Vec<LogEntry> 
     };
     // Enforce reasonable limits to prevent memory exhaustion
     let max_entries = limit.min(10_000);
-    let entries: Vec<LogEntry> = tree
-        .range(prefix.clone()..)
-        .filter(|res| match res {
-            Ok((key, _)) => key.starts_with(&prefix),
-            Err(_) => false,
-        })
+    let mut entries: Vec<LogEntry> = tree
+        .scan_prefix(prefix)
         .rev()
         .take(max_entries)
         .filter_map(|result| {
@@ -184,6 +180,9 @@ fn load_from_tree(tree: &Tree, repo_path: &Path, limit: usize) -> Vec<LogEntry> 
             })
         })
         .collect();
+    // The sled keys sort by timestamp, so the reverse scan yields newest first.
+    // Keep the same oldest-first contract as the in-memory path.
+    entries.reverse();
     entries
 }
 
@@ -204,5 +203,114 @@ impl PersistedLogEntry {
             message: entry.message.clone(),
             timestamp: entry.timestamp,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{thread, time::Duration};
+
+    fn tree() -> Tree {
+        sled::Config::new()
+            .temporary(true)
+            .open()
+            .expect("open temporary sled db")
+            .open_tree("logs")
+            .expect("open logs tree")
+    }
+
+    fn record(book: &LogBook, repo: &Path, message: &str) {
+        book.record(repo, message);
+        // Log keys use nanoseconds; keep test records distinct on coarse clocks.
+        thread::sleep(Duration::from_millis(1));
+    }
+
+    fn messages(entries: Vec<LogEntry>) -> Vec<String> {
+        entries.into_iter().map(|entry| entry.message).collect()
+    }
+
+    #[test]
+    fn enforces_capacity_and_limit_in_memory() {
+        let book = LogBook::new(2);
+        let repo = Path::new("/repo");
+        record(&book, repo, "one");
+        record(&book, repo, "two");
+        record(&book, repo, "three");
+
+        assert_eq!(messages(book.recent(repo, 10)), ["two", "three"]);
+        assert_eq!(messages(book.recent(repo, 1)), ["three"]);
+    }
+
+    #[test]
+    fn restores_oldest_first_after_restart() {
+        let tree = tree();
+        let repo = Path::new("/repo");
+        let book = LogBook::with_persistence(10, tree.clone());
+        record(&book, repo, "one");
+        record(&book, repo, "two");
+        record(&book, repo, "three");
+
+        let restarted = LogBook::with_persistence(10, tree);
+        assert_eq!(messages(restarted.recent(repo, 2)), ["two", "three"]);
+    }
+
+    #[test]
+    fn scans_only_the_requested_repository_prefix() {
+        let tree = tree();
+        let repo = Path::new("/repo");
+        let other = Path::new("/repo2");
+        let book = LogBook::with_persistence(10, tree.clone());
+        record(&book, repo, "repo");
+        record(&book, other, "repo2");
+
+        let restarted = LogBook::with_persistence(10, tree);
+        assert_eq!(messages(restarted.recent(repo, 10)), ["repo"]);
+        assert_eq!(messages(restarted.recent(other, 10)), ["repo2"]);
+    }
+
+    #[test]
+    fn prunes_only_entries_older_than_cutoff() {
+        let tree = tree();
+        let repo = Path::new("/repo");
+        let book = LogBook::with_persistence(10, tree.clone());
+        record(&book, repo, "old");
+        let old_key = tree
+            .iter()
+            .keys()
+            .next()
+            .expect("old entry key")
+            .expect("read old entry key");
+        record(&book, repo, "new");
+
+        // Make the first entry unambiguously older than the cutoff while keeping
+        // the second entry fresh.
+        let old_value = tree
+            .get(&old_key)
+            .expect("read old entry")
+            .expect("old value");
+        tree.remove(&old_key).expect("remove old entry");
+        let old_timestamp = SystemTime::now()
+            .checked_sub(Duration::from_secs(3600))
+            .expect("old timestamp");
+        let old_record = PersistedLogEntry {
+            repo_path: repo.to_path_buf(),
+            message: bounded_bincode()
+                .deserialize::<PersistedLogEntry>(&old_value)
+                .expect("decode old entry")
+                .message,
+            timestamp: old_timestamp,
+        };
+        tree.insert(
+            log_key(repo, old_timestamp),
+            bounded_bincode()
+                .serialize(&old_record)
+                .expect("encode old entry"),
+        )
+        .expect("rewrite old entry");
+
+        assert_eq!(book.prune_old_entries(Duration::from_secs(60)), 1);
+        let restarted = LogBook::with_persistence(10, tree);
+        assert_eq!(messages(restarted.recent(repo, 10)), ["new"]);
     }
 }
